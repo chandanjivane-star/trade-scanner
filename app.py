@@ -5,6 +5,7 @@ st.set_page_config(page_title="TRADE SCANNER", layout="wide")
 
 st.title("🚀 TRADE SCANNER")
 st.subheader("CoinDCX Futures Market")
+coins = []
 
 URL = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
 
