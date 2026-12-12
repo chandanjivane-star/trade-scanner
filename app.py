@@ -2,31 +2,34 @@
 import streamlit as st
 import requests
 import time
+import math
+import pandas as pd
 
 st.set_page_config(page_title="TRADE SCANNER", layout="wide")
 
 st.title("🚀 TRADE SCANNER")
-st.subheader("CoinDCX Futures Market")
+st.subheader("CoinDCX Futures - EMA 9 / EMA 21")
 
 if "coins" not in st.session_state:
     st.session_state.coins = []
 
 URL = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
 
+
 def get_ema(values, period):
     multiplier = 2 / (period + 1)
     ema = values[0]
-
     result = []
+
     for value in values:
-        ema = (value * multiplier) + (ema * (1 - multiplier))
+        ema = value * multiplier + ema * (1 - multiplier)
         result.append(ema)
 
     return result
 
+
 def get_candles(pair):
     url = "https://public.coindcx.com/market_data/candlesticks"
-
     now = int(time.time())
 
     params = {
@@ -37,7 +40,7 @@ def get_candles(pair):
         "pcode": "f"
     }
 
-    response = requests.get(url, params=params, timeout=20)
+    response = requests.get(url, params=params, timeout=15)
     response.raise_for_status()
 
     result = response.json()
@@ -48,11 +51,11 @@ def get_candles(pair):
     candles = result.get("data", [])
     candles = sorted(candles, key=lambda x: x["time"])
 
-    # Latest candle may still be forming
     if len(candles) > 1:
         candles = candles[:-1]
 
     return candles
+
 
 if st.button("🔄 LOAD FUTURES COINS"):
     try:
@@ -66,41 +69,48 @@ if st.button("🔄 LOAD FUTURES COINS"):
         )
 
     except Exception as e:
-        st.error(str(e))
+        st.error(f"Loading Error: {e}")
+
 
 if st.session_state.coins:
-    st.write("First 5 Futures Coins:")
-    st.write(st.session_state.coins[:5])
 
-st.subheader("₿ BTC-USDT Futures Data")
+    total_coins = len(st.session_state.coins)
+    total_batches = math.ceil(total_coins / 50)
 
-if st.button("LOAD BTC DATA"):
-    try:
-        candles = get_candles("B-BTC_USDT")
-        st.success(f"BTC Candles: {len(candles)}")
-        st.json(candles)
+    st.success(f"Loaded {total_coins} Futures Coins")
 
-    except Exception as e:
-        st.error(str(e))
+    batch = st.selectbox(
+        "SELECT COIN BATCH",
+        list(range(1, total_batches + 1))
+    )
 
-st.subheader("🔥 EMA 9 / EMA 21 SCANNER")
+    start = (batch - 1) * 50
+    end = min(start + 50, total_coins)
 
-if st.button("SCAN 5 COINS"):
-    if not st.session_state.coins:
-        st.warning("First LOAD FUTURES COINS")
+    st.write(f"Scanning Coins: {start + 1} to {end}")
 
-    else:
-        for coin in st.session_state.coins[:5]:
+    if st.button("🚀 SCAN 50 COINS"):
 
-            st.write(f"### {coin}")
+        results = []
+        errors = []
+
+        progress = st.progress(0)
+        status = st.empty()
+
+        selected_coins = st.session_state.coins[start:end]
+
+        for index, coin in enumerate(selected_coins):
+
+            status.write(f"Scanning: {coin}")
 
             try:
                 candles = get_candles(coin)
 
                 if len(candles) < 30:
-                    st.warning(
-                        f"Not enough candles: {len(candles)}"
-                    )
+                    errors.append({
+                        "Coin": coin,
+                        "Error": "Not enough candles"
+                    })
                     continue
 
                 closes = [
@@ -132,21 +142,49 @@ if st.button("SCAN 5 COINS"):
                 else:
                     signal = "WAIT"
 
-                st.write(f"Candles: {len(candles)}")
-                st.write(f"Latest Close: {closes[-1]}")
-                st.write(f"EMA 9: {current_fast:.8f}")
-                st.write(f"EMA 21: {current_slow:.8f}")
-
-                if signal == "LONG":
-                    st.success("🟢 LONG")
-
-                elif signal == "SHORT":
-                    st.error("🔴 SHORT")
-
-                else:
-                    st.info("⏳ WAIT")
+                results.append({
+                    "Coin": coin,
+                    "Signal": signal,
+                    "Price": closes[-1],
+                    "EMA 9": current_fast,
+                    "EMA 21": current_slow,
+                    "Candles": len(candles)
+                })
 
             except Exception as e:
-                st.warning(f"{coin}: {e}")
+                errors.append({
+                    "Coin": coin,
+                    "Error": str(e)
+                })
 
-            time.sleep(0.2)
+            progress.progress((index + 1) / len(selected_coins))
+            time.sleep(0.25)
+
+        status.success("SCAN COMPLETED!")
+
+        if results:
+            df = pd.DataFrame(results)
+
+            st.subheader("📊 SCAN RESULTS")
+
+            long_count = sum(df["Signal"] == "LONG")
+            short_count = sum(df["Signal"] == "SHORT")
+            wait_count = sum(df["Signal"] == "WAIT")
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric("LONG", long_count)
+            col2.metric("SHORT", short_count)
+            col3.metric("WAIT", wait_count)
+
+            st.dataframe(df, use_container_width=True)
+
+        if errors:
+            st.subheader("⚠️ COINS WITH ERRORS")
+            st.dataframe(
+                pd.DataFrame(errors),
+                use_container_width=True
+            )
+
+else:
+    st.info("First click LOAD FUTURES COINS")
