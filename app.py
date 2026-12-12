@@ -1,11 +1,15 @@
+
 import streamlit as st
 import requests
 import time
+
 st.set_page_config(page_title="TRADE SCANNER", layout="wide")
 
 st.title("🚀 TRADE SCANNER")
 st.subheader("CoinDCX Futures Market")
-coins = []
+
+if "coins" not in st.session_state:
+    st.session_state.coins = []
 
 URL = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
 
@@ -13,13 +17,19 @@ if st.button("🔄 LOAD FUTURES COINS"):
     try:
         response = requests.get(URL, timeout=20)
         response.raise_for_status()
-        coins = response.json()
+        st.session_state.coins = response.json()
 
-        st.success(f"Total Active Futures: {len(coins)}")
-        st.write(coins)
+        st.success(
+            f"Total Active Futures: {len(st.session_state.coins)}"
+        )
 
     except Exception as e:
         st.error(str(e))
+
+if st.session_state.coins:
+    st.subheader("First 5 Futures Coins")
+    st.write(st.session_state.coins[:5])
+
 st.subheader("BTC-USDT Futures Data")
 
 if st.button("LOAD BTC DATA"):
@@ -46,4 +56,3 @@ if st.button("LOAD BTC DATA"):
 
     except Exception as e:
         st.error(str(e))
-st.subheader("TEST: 5 FUTURES COINS")
