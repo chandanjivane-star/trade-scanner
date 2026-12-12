@@ -46,3 +46,6 @@ if st.button("LOAD BTC DATA"):
     except Exception as e:
         st.error(str(e))
 st.subheader("TEST: 5 FUTURES COINS")
+if st.button("TEST 5 COINS DATA"):
+    for coin in coins[:5]:
+        st.write("Checking:", coin)
