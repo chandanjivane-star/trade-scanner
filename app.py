@@ -1,18 +1,21 @@
 import streamlit as st
 import requests
 
-st.title("TRADE SCANNER")
+st.set_page_config(page_title="TRADE SCANNER", layout="wide")
 
-url = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
+st.title("🚀 TRADE SCANNER")
+st.subheader("CoinDCX Futures Market")
 
-try:
-    response = requests.get(url, timeout=15)
-    response.raise_for_status()
-    coins = response.json()
+URL = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
 
-    st.success("CoinDCX Connected!")
-    st.write("Total Active Futures:", len(coins))
-    st.write(coins)
+if st.button("🔄 LOAD FUTURES COINS"):
+    try:
+        response = requests.get(URL, timeout=20)
+        response.raise_for_status()
+        coins = response.json()
 
-except Exception as e:
-    st.error(f"Connection Error: {e}")
+        st.success(f"Total Active Futures: {len(coins)}")
+        st.write(coins)
+
+    except Exception as e:
+        st.error(str(e))
