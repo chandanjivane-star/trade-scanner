@@ -2,18 +2,16 @@
 import streamlit as st
 import requests
 import time
-import math
-import pandas as pd
 
 st.set_page_config(page_title="TRADE SCANNER", layout="wide")
 
 st.title("🚀 TRADE SCANNER")
-st.subheader("CoinDCX Futures - All Coins Scanner")
+st.subheader("Select Your 10 Futures Coins")
+
+URL = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
 
 if "coins" not in st.session_state:
     st.session_state.coins = []
-
-URL = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
 
 
 def get_ema(values, period):
@@ -29,18 +27,21 @@ def get_ema(values, period):
 
 
 def get_candles(pair):
-    url = "https://public.coindcx.com/market_data/candlesticks"
     now = int(time.time())
 
     params = {
         "pair": pair,
-        "from": now - (6 * 60 * 60),
+        "from": now - 6 * 60 * 60,
         "to": now,
         "resolution": "5",
         "pcode": "f"
     }
 
-    response = requests.get(url, params=params, timeout=8)
+    response = requests.get(
+        "https://public.coindcx.com/market_data/candlesticks",
+        params=params,
+        timeout=15
+    )
     response.raise_for_status()
 
     result = response.json()
@@ -48,8 +49,10 @@ def get_candles(pair):
     if result.get("s") != "ok":
         raise Exception(str(result))
 
-    candles = result.get("data", [])
-    candles = sorted(candles, key=lambda x: x["time"])
+    candles = sorted(
+        result.get("data", []),
+        key=lambda x: x["time"]
+    )
 
     if len(candles) > 1:
         candles = candles[:-1]
@@ -65,7 +68,7 @@ if st.button("🔄 LOAD FUTURES COINS"):
         st.session_state.coins = response.json()
 
         st.success(
-            f"Total Active Futures: {len(st.session_state.coins)}"
+            f"Loaded {len(st.session_state.coins)} active coins"
         )
 
     except Exception as e:
@@ -74,58 +77,72 @@ if st.button("🔄 LOAD FUTURES COINS"):
 
 if st.session_state.coins:
 
-    total = len(st.session_state.coins)
+    coins = st.session_state.coins
 
-    st.success(f"Loaded {total} Futures Coins")
+    st.success(f"Available Futures: {len(coins)}")
 
-    st.write("सर्व कॉइन्स स्कॅन करण्यासाठी खाली क्लिक करा.")
+    gold = [
+        c for c in coins
+        if any(x in c.upper() for x in ["XAU", "PAXG"])
+    ]
 
-    if st.button("🚀 SCAN ALL 510 COINS"):
+    silver = [
+        c for c in coins
+        if "XAG" in c.upper()
+    ]
 
-        results = []
-        errors = []
+    st.write("🟡 Gold Futures:", gold if gold else "Not in active USDT list")
+    st.write("⚪ Silver Futures:", silver if silver else "Not in active USDT list")
 
-        progress = st.progress(0)
-        status = st.empty()
+    selected = st.multiselect(
+        "🔍 SEARCH AND SELECT MAXIMUM 10 COINS",
+        options=coins,
+        max_selections=10,
+        placeholder="Type coin name to search..."
+    )
 
-        for index, coin in enumerate(st.session_state.coins):
+    st.write(f"Selected: {len(selected)} / 10")
 
-            status.write(
-                f"Scanning {index + 1}/{total}: {coin}"
-            )
+    if st.button("🚀 SCAN SELECTED COINS"):
 
-            try:
-                candles = get_candles(coin)
+        if not selected:
+            st.warning("Please select at least one coin.")
 
-                if len(candles) < 30:
-                    errors.append({
-                        "Coin": coin,
-                        "Error": "Not enough candles"
-                    })
-                else:
+        else:
+            results = []
+            errors = []
+
+            progress = st.progress(0)
+            status = st.empty()
+
+            for index, coin in enumerate(selected):
+
+                status.write(
+                    f"Scanning {index + 1}/{len(selected)}: {coin}"
+                )
+
+                try:
+                    candles = get_candles(coin)
+
+                    if len(candles) < 30:
+                        raise Exception("Not enough candles")
+
                     closes = [
-                        float(candle["close"])
-                        for candle in candles
+                        float(c["close"]) for c in candles
                     ]
 
                     ema9 = get_ema(closes, 9)
                     ema21 = get_ema(closes, 21)
 
-                    previous_fast = ema9[-2]
-                    previous_slow = ema21[-2]
-
-                    current_fast = ema9[-1]
-                    current_slow = ema21[-1]
-
                     if (
-                        previous_fast <= previous_slow
-                        and current_fast > current_slow
+                        ema9[-2] <= ema21[-2]
+                        and ema9[-1] > ema21[-1]
                     ):
                         signal = "LONG"
 
                     elif (
-                        previous_fast >= previous_slow
-                        and current_fast < current_slow
+                        ema9[-2] >= ema21[-2]
+                        and ema9[-1] < ema21[-1]
                     ):
                         signal = "SHORT"
 
@@ -136,59 +153,53 @@ if st.session_state.coins:
                         "Coin": coin,
                         "Signal": signal,
                         "Price": closes[-1],
-                        "EMA 9": current_fast,
-                        "EMA 21": current_slow,
-                        "Candles": len(candles)
+                        "EMA 9": round(ema9[-1], 8),
+                        "EMA 21": round(ema21[-1], 8)
                     })
 
-            except Exception as e:
-                errors.append({
-                    "Coin": coin,
-                    "Error": str(e)
-                })
+                except Exception as e:
+                    errors.append({
+                        "Coin": coin,
+                        "Error": str(e)
+                    })
 
-            progress.progress((index + 1) / total)
-            time.sleep(0.25)
+                progress.progress(
+                    (index + 1) / len(selected)
+                )
 
-        status.success("✅ ALL COINS SCAN COMPLETED!")
+                time.sleep(0.25)
 
-        if results:
-            df = pd.DataFrame(results)
+            status.success("✅ SCAN COMPLETED")
 
-            long_count = sum(df["Signal"] == "LONG")
-            short_count = sum(df["Signal"] == "SHORT")
-            wait_count = sum(df["Signal"] == "WAIT")
+            if results:
+                st.subheader("📊 SCAN RESULTS")
 
-            st.subheader("📊 FINAL SCAN RESULTS")
+                long_count = sum(
+                    r["Signal"] == "LONG" for r in results
+                )
+                short_count = sum(
+                    r["Signal"] == "SHORT" for r in results
+                )
+                wait_count = sum(
+                    r["Signal"] == "WAIT" for r in results
+                )
 
-            col1, col2, col3, col4 = st.columns(4)
+                c1, c2, c3 = st.columns(3)
+                c1.metric("LONG", long_count)
+                c2.metric("SHORT", short_count)
+                c3.metric("WAIT", wait_count)
 
-            col1.metric("LONG", long_count)
-            col2.metric("SHORT", short_count)
-            col3.metric("WAIT", wait_count)
-            col4.metric("SCANNED", len(results))
+                st.dataframe(
+                    results,
+                    use_container_width=True
+                )
 
-            st.dataframe(df, use_container_width=True)
-
-            st.subheader("🟢 LONG SIGNALS")
-            st.dataframe(
-                df[df["Signal"] == "LONG"],
-                use_container_width=True
-            )
-
-            st.subheader("🔴 SHORT SIGNALS")
-            st.dataframe(
-                df[df["Signal"] == "SHORT"],
-                use_container_width=True
-            )
-
-        if errors:
-            st.subheader("⚠️ SCAN ERRORS")
-            st.write(f"Errors: {len(errors)}")
-            st.dataframe(
-                pd.DataFrame(errors),
-                use_container_width=True
-            )
+            if errors:
+                st.subheader("⚠️ SCAN ERRORS")
+                st.dataframe(
+                    errors,
+                    use_container_width=True
+                )
 
 else:
     st.info("First click LOAD FUTURES COINS")
