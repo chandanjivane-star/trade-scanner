@@ -24,18 +24,24 @@ st.subheader("BTC-USDT Futures Data")
 if st.button("LOAD BTC DATA"):
     try:
         url = "https://public.coindcx.com/market_data/candlesticks"
+
         params = {
             "pair": "B-BTC_USDT",
-            "interval": "5m",
-            "limit": 10
+            "from": int(time.time()) - 3600,
+            "to": int(time.time()),
+            "resolution": "5",
+            "pcode": "f"
         }
 
         response = requests.get(url, params=params, timeout=20)
         response.raise_for_status()
-        data = response.json()
+        result = response.json()
 
-        st.success("BTC Data Loaded!")
-        st.write(data)
+        if result.get("s") == "ok":
+            st.success("BTC Futures Data Loaded!")
+            st.json(result.get("data", []))
+        else:
+            st.error(str(result))
 
     except Exception as e:
         st.error(str(e))
