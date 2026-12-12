@@ -19,3 +19,5 @@ if st.button("🔄 LOAD FUTURES COINS"):
 
     except Exception as e:
         st.error(str(e))
+st.subheader("BTC-USDT Market Data")
+st.write("BTC data test coming next...")
