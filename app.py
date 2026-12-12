@@ -1,6 +1,6 @@
 import streamlit as st
 import requests
-
+import time
 st.set_page_config(page_title="TRADE SCANNER", layout="wide")
 
 st.title("🚀 TRADE SCANNER")
