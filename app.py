@@ -16,9 +16,6 @@ ACTIVE_API = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/activ
 st.title("📊 TRADE SCANNER")
 st.caption("CoinDCX USDT Futures | Multi-Timeframe Scanner")
 
-# -----------------------------
-# SESSION STATE
-# -----------------------------
 if "symbols" not in st.session_state:
     st.session_state.symbols = []
 
@@ -56,9 +53,8 @@ def load_symbols():
 # -----------------------------
 def get_candles(pair, resolution, limit):
     now = int(time.time())
-
     seconds = int(resolution) * 60
-    start = now - (seconds * (limit + 5))
+    start = now - seconds * (limit + 5)
 
     params = {
         "pair": pair,
@@ -68,13 +64,8 @@ def get_candles(pair, resolution, limit):
         "pcode": "f"
     }
 
-    response = requests.get(
-        API,
-        params=params,
-        timeout=25
-    )
+    response = requests.get(API, params=params, timeout=25)
     response.raise_for_status()
-
     data = response.json()
 
     if isinstance(data, dict):
@@ -85,32 +76,26 @@ def get_candles(pair, resolution, limit):
 
     df = pd.DataFrame(data)
 
-    required = ["open", "high", "low", "close"]
+    required = ["time", "open", "high", "low", "close"]
 
     if not all(col in df.columns for col in required):
-        return pd.DataFrame()
-
-    if "time" not in df.columns:
         return pd.DataFrame()
 
     for col in required:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df["time"] = pd.to_numeric(df["time"], errors="coerce")
-
-    df = df.dropna(subset=["time"] + required)
+    df = df.dropna(subset=required)
 
     if df.empty:
         return df
 
-    # Convert milliseconds to seconds if needed
     if df["time"].max() > 100000000000:
         df["time"] = df["time"] / 1000
 
     df = df.sort_values("time")
     df = df.drop_duplicates(subset=["time"])
 
-    # Keep completed candles only
+    # Completed candles only
     df = df[df["time"] + seconds <= now]
 
     return df.tail(limit).reset_index(drop=True)
@@ -120,10 +105,7 @@ def get_candles(pair, resolution, limit):
 # EMA
 # -----------------------------
 def ema(series, period):
-    return series.ewm(
-        span=period,
-        adjust=False
-    ).mean()
+    return series.ewm(span=period, adjust=False).mean()
 
 
 def get_trend(df):
@@ -135,8 +117,7 @@ def get_trend(df):
 
     if e9 > e21:
         return "BULLISH"
-
-    if e9 < e21:
+    elif e9 < e21:
         return "BEARISH"
 
     return "SIDEWAYS"
@@ -150,10 +131,7 @@ def make_15m_candles(df):
         return pd.DataFrame()
 
     data = df.copy()
-
-    data["bucket"] = (
-        (data["time"] // 900) * 900
-    )
+    data["bucket"] = (data["time"] // 900) * 900
 
     rows = []
 
@@ -161,9 +139,9 @@ def make_15m_candles(df):
         group = group.sort_values("time")
 
         expected = [
-            bucket,
-            bucket + 300,
-            bucket + 600
+            int(bucket),
+            int(bucket + 300),
+            int(bucket + 600)
         ]
 
         actual = group["time"].astype(int).tolist()
@@ -209,7 +187,7 @@ def get_atr(df, period=14):
 
 
 # -----------------------------
-# 5M ENTRY
+# 5M ENTRY WITH 5-CANDLE PULLBACK
 # -----------------------------
 def get_entry(df):
     if len(df) < 30:
@@ -220,8 +198,23 @@ def get_entry(df):
     data["ema9"] = ema(data["close"], 9)
     data["ema21"] = ema(data["close"], 21)
 
-    previous = data.iloc[-2]
     latest = data.iloc[-1]
+    previous = data.iloc[-2]
+
+    recent = data.iloc[-6:-1]
+
+    bullish_trend = latest["ema9"] > latest["ema21"]
+    bearish_trend = latest["ema9"] < latest["ema21"]
+
+    # Recent bullish EMA9 touch
+    bullish_touch = (
+        recent["low"] <= recent["ema9"]
+    ).any()
+
+    # Recent bearish EMA9 touch
+    bearish_touch = (
+        recent["high"] >= recent["ema9"]
+    ).any()
 
     # Bullish crossover
     if (
@@ -239,7 +232,8 @@ def get_entry(df):
 
     # Bullish pullback
     if (
-        previous["low"] <= previous["ema9"]
+        bullish_trend
+        and bullish_touch
         and latest["close"] > latest["ema9"]
         and latest["close"] > latest["open"]
     ):
@@ -247,7 +241,8 @@ def get_entry(df):
 
     # Bearish pullback
     if (
-        previous["high"] >= previous["ema9"]
+        bearish_trend
+        and bearish_touch
         and latest["close"] < latest["ema9"]
         and latest["close"] < latest["open"]
     ):
@@ -323,19 +318,21 @@ if st.button("LOAD FUTURES COINS", type="primary"):
 
 
 # -----------------------------
-# COIN SELECTION
+# SELECT COINS
 # -----------------------------
 st.subheader("2. Select Coins")
 
 if st.session_state.symbols:
 
+    default_coins = [
+        x for x in ["B-BTC_USDT"]
+        if x in st.session_state.symbols
+    ]
+
     selected = st.multiselect(
         "Select maximum 10 USDT Futures",
         options=st.session_state.symbols,
-        default=[
-            x for x in ["B-BTC_USDT"]
-            if x in st.session_state.symbols
-        ],
+        default=default_coins,
         max_selections=10
     )
 
@@ -357,18 +354,11 @@ if st.session_state.symbols:
 
             for index, pair in enumerate(selected):
 
-                status.write(
-                    f"Scanning {pair}..."
-                )
+                status.write(f"Scanning {pair}...")
 
                 try:
-                    # 5 minute data
                     df5 = get_candles(pair, "5", 288)
-
-                    # 1 hour data
                     df1h = get_candles(pair, "60", 72)
-
-                    # 15 minute data from 5 minute candles
                     df15 = make_15m_candles(df5)
 
                     if (
@@ -379,9 +369,9 @@ if st.session_state.symbols:
                         results.append({
                             "Coin": pair,
                             "Signal": "WAIT",
-                            "1H Trend": "DATA LOW",
+                            "1H Trend": get_trend(df1h),
                             "15M Confirm": "DATA LOW",
-                            "5M Trend": "DATA LOW",
+                            "5M Trend": get_trend(df5),
                             "5M Entry": "WAIT",
                             "Entry Type": "DATA LOW"
                         })
@@ -426,10 +416,7 @@ if st.session_state.symbols:
                     }
 
                     if signal in ["LONG", "SHORT"]:
-                        levels = calculate_levels(
-                            df5,
-                            signal
-                        )
+                        levels = calculate_levels(df5, signal)
 
                         if levels:
                             row.update(levels)
@@ -470,15 +457,12 @@ if st.session_state.symbols:
             )
 
 else:
-    st.info(
-        "First click LOAD FUTURES COINS to load the coin list."
-    )
-
+    st.info("First click LOAD FUTURES COINS to load the coin list.")
 
 st.divider()
 
 st.caption(
     "Educational scanner only. Signals are not guaranteed. "
-    "Targets 1, 2 and 3 are mathematical risk multiples, "
-    "not confirmed liquidity zones. Test with paper trading first."
+    "Targets are mathematical risk multiples, not confirmed liquidity zones. "
+    "Test with paper trading first."
 )
