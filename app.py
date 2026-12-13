@@ -17,9 +17,9 @@ CANDLE_URL = "https://public.coindcx.com/market_data/candlesticks"
 
 
 def get_json(url, params=None):
-    response = requests.get(url, params=params, timeout=25)
-    response.raise_for_status()
-    return response.json()
+    r = requests.get(url, params=params, timeout=25)
+    r.raise_for_status()
+    return r.json()
 
 
 def get_price_records(data):
@@ -35,10 +35,7 @@ def get_price_records(data):
             for x in data if isinstance(x, dict)
         }
 
-    if isinstance(data, dict):
-        return data
-
-    return {}
+    return data if isinstance(data, dict) else {}
 
 
 def first_value(item, keys, default=0):
@@ -90,9 +87,7 @@ def load_market():
             })
 
     if not rows:
-        raise ValueError(
-            "Volume data format not recognized. CoinDCX price API response needs checking."
-        )
+        raise ValueError("Futures volume data unavailable")
 
     return pd.DataFrame(rows).sort_values(
         "24H Volume", ascending=False
@@ -117,7 +112,6 @@ def get_candles(pair, interval, limit):
         data = data.get("data", [])
 
     df = pd.DataFrame(data)
-
     needed = ["open", "high", "low", "close", "time"]
 
     if df.empty or not all(c in df.columns for c in needed):
@@ -144,9 +138,7 @@ def make_15m(df):
         return pd.DataFrame()
 
     temp = df.copy()
-    temp["datetime"] = pd.to_datetime(
-        temp["time"], unit="s", utc=True
-    )
+    temp["datetime"] = pd.to_datetime(temp["time"], unit="s", utc=True)
     temp = temp.set_index("datetime")
 
     result = temp.resample("15min").agg({
@@ -313,10 +305,7 @@ def pullback_entry(df):
     return "WAIT", "NO ENTRY"
 
 
-def quality_score(direction, t1, t15, t5, struct, sweep, gap, ob, entry_type):
-    if direction not in ["LONG", "SHORT"]:
-        return 0
-
+def quality_score(direction, t1, t15, t5, struct, sweep, gap, ob, entry):
     wanted = "BULLISH" if direction == "LONG" else "BEARISH"
 
     wanted_struct = (
@@ -344,7 +333,7 @@ def quality_score(direction, t1, t15, t5, struct, sweep, gap, ob, entry_type):
         score += 5
     if ob == wanted_ob:
         score += 5
-    if entry_type == "PULLBACK":
+    if entry == direction:
         score += 10
 
     return score
@@ -355,10 +344,7 @@ def risk_levels(df, direction, atr):
     recent = df.tail(10)
 
     if direction == "LONG":
-        sl = min(
-            float(recent["low"].min()),
-            entry - 1.5 * atr
-        )
+        sl = min(float(recent["low"].min()), entry - 1.5 * atr)
         risk = entry - sl
 
         if risk <= 0:
@@ -373,10 +359,7 @@ def risk_levels(df, direction, atr):
             "Risk per unit": risk
         }
 
-    sl = max(
-        float(recent["high"].max()),
-        entry + 1.5 * atr
-    )
+    sl = max(float(recent["high"].max()), entry + 1.5 * atr)
     risk = sl - entry
 
     if risk <= 0:
@@ -415,20 +398,39 @@ def scan_coin(pair):
     gap = fvg(df5)
     ob = order_block(df5)
 
-    direction = "WAIT"
-
-    if t1 == t15 == t5 == "BULLISH" and entry == "LONG":
-        direction = "LONG"
-
-    elif t1 == t15 == t5 == "BEARISH" and entry == "SHORT":
-        direction = "SHORT"
-
-    score = quality_score(
-        direction, t1, t15, t5,
-        struct, sweep, gap, ob, entry_type
+    long_score = quality_score(
+        "LONG", t1, t15, t5,
+        struct, sweep, gap, ob, entry
     )
 
-    final_signal = direction if score >= MIN_SCORE else "WAIT"
+    short_score = quality_score(
+        "SHORT", t1, t15, t5,
+        struct, sweep, gap, ob, entry
+    )
+
+    if long_score > short_score:
+        bias = "LONG BIAS"
+        best_score = long_score
+        direction = "LONG"
+    elif short_score > long_score:
+        bias = "SHORT BIAS"
+        best_score = short_score
+        direction = "SHORT"
+    else:
+        bias = "NEUTRAL"
+        best_score = long_score
+        direction = "WAIT"
+
+    aligned = (
+        (direction == "LONG" and t1 == t15 == t5 == "BULLISH" and entry == "LONG")
+        or
+        (direction == "SHORT" and t1 == t15 == t5 == "BEARISH" and entry == "SHORT")
+    )
+
+    final_signal = "WAIT"
+
+    if aligned and best_score >= MIN_SCORE:
+        final_signal = direction
 
     levels = {
         "Entry": None,
@@ -452,7 +454,7 @@ def scan_coin(pair):
         else:
             final_signal = "WAIT"
 
-    reason = "Score below 70 or trend/entry not aligned"
+    reason = "Trend/entry not aligned or score below 70"
 
     if final_signal in ["LONG", "SHORT"]:
         reason = "Trend + Pullback + SMC confirmation"
@@ -460,7 +462,8 @@ def scan_coin(pair):
     return {
         "Coin": pair,
         "Signal": final_signal,
-        "Quality Score": score,
+        "Bias": bias,
+        "Quality Score": f"{best_score}/100",
         "Reason": reason,
         "1H Trend": t1,
         "15M Trend": t15,
@@ -520,7 +523,6 @@ if "market" in st.session_state:
     st.caption("Minimum Quality Score: 70 / 100")
 
     if st.button("START SCAN", type="primary"):
-
         if not selected:
             st.warning("Please select coins.")
 
@@ -549,7 +551,6 @@ if "market" in st.session_state:
                 result_df = pd.DataFrame(results)
 
                 st.subheader("Scan Results")
-
                 st.dataframe(
                     result_df,
                     use_container_width=True,
@@ -565,20 +566,9 @@ if "market" in st.session_state:
 
                 a, b, c = st.columns(3)
 
-                a.metric(
-                    "LONG",
-                    int((result_df["Signal"] == "LONG").sum())
-                )
-
-                b.metric(
-                    "SHORT",
-                    int((result_df["Signal"] == "SHORT").sum())
-                )
-
-                c.metric(
-                    "WAIT",
-                    int((result_df["Signal"] == "WAIT").sum())
-                )
+                a.metric("LONG", int((result_df["Signal"] == "LONG").sum()))
+                b.metric("SHORT", int((result_df["Signal"] == "SHORT").sum()))
+                c.metric("WAIT", int((result_df["Signal"] == "WAIT").sum()))
 
             else:
                 st.warning("No complete candle data found. Please scan again.")
