@@ -4,10 +4,7 @@ import requests
 import time
 import pandas as pd
 
-st.set_page_config(
-    page_title="TRADE SCANNER",
-    layout="wide"
-)
+st.set_page_config(page_title="TRADE SCANNER", layout="wide")
 
 st.title("🚀 TRADE SCANNER")
 st.subheader("CoinDCX Multi-Timeframe Futures Scanner")
@@ -32,17 +29,17 @@ def get_ema(values, period):
     return result
 
 
-# TIMESTAMP TO SECONDS
+# TIMESTAMP
 def timestamp_seconds(value):
     timestamp = int(value)
 
     if timestamp > 100000000000:
-        timestamp = timestamp // 1000
+        timestamp //= 1000
 
     return timestamp
 
 
-# GET CANDLE DATA
+# GET CANDLES
 def get_candles(pair, resolution="5", hours=24):
     now = int(time.time())
 
@@ -66,9 +63,10 @@ def get_candles(pair, resolution="5", hours=24):
     if result.get("s") != "ok":
         raise Exception(str(result))
 
-    candles = result.get("data", [])
-
-    return sorted(candles, key=lambda x: x["time"])
+    return sorted(
+        result.get("data", []),
+        key=lambda x: x["time"]
+    )
 
 
 # REMOVE INCOMPLETE CANDLES
@@ -82,7 +80,7 @@ def completed_candles(candles, minutes):
     ]
 
 
-# CREATE COMPLETE 15M CANDLES FROM 5M
+# CREATE 15M FROM 5M
 def make_15m_candles(candles):
     groups = {}
 
@@ -100,7 +98,6 @@ def make_15m_candles(candles):
             key=lambda x: x["time"]
         )
 
-        # Only use complete 15M groups
         if len(group) != 3:
             continue
 
@@ -119,7 +116,7 @@ def make_15m_candles(candles):
     return result
 
 
-# GET EMA TREND
+# EMA TREND
 def get_trend(candles):
     closes = [float(c["close"]) for c in candles]
 
@@ -136,14 +133,13 @@ def get_trend(candles):
     return trend, closes[-1], ema9[-1], ema21[-1]
 
 
-# FIND RECENT 5M EMA CROSSOVER
+# 5M ENTRY CROSSOVER
 def get_recent_entry(candles):
     closes = [float(c["close"]) for c in candles]
 
     ema9 = get_ema(closes, 9)
     ema21 = get_ema(closes, 21)
 
-    # Check latest 3 completed candles
     start = max(1, len(closes) - 3)
 
     for i in range(len(closes) - 1, start - 1, -1):
@@ -205,13 +201,10 @@ if st.session_state.coins:
 
     st.write(f"Selected: {len(selected)} / 10")
 
-
-    # MULTI TIMEFRAME SCANNER
+    # MULTI-TIMEFRAME SCANNER
     st.header("3. MULTI-TIMEFRAME SCANNER")
 
-    st.write(
-        "1H Trend + 15M Confirmation + 5M Entry"
-    )
+    st.write("1H Trend + 15M Confirmation + 5M Trend + 5M Entry")
 
     if st.button("🚀 START MULTI-TIMEFRAME SCAN"):
 
@@ -232,34 +225,26 @@ if st.session_state.coins:
                 )
 
                 try:
-                    # Fetch 5M data
+                    # 5M DATA
                     raw_5m = get_candles(
                         coin,
                         resolution="5",
                         hours=24
                     )
 
-                    candles_5m = completed_candles(
-                        raw_5m,
-                        5
-                    )
+                    candles_5m = completed_candles(raw_5m, 5)
 
-                    # Create 15M from completed 5M
-                    candles_15m = make_15m_candles(
-                        candles_5m
-                    )
+                    # 15M DATA FROM 5M
+                    candles_15m = make_15m_candles(candles_5m)
 
-                    # Fetch 1H data
+                    # 1H DATA
                     raw_1h = get_candles(
                         coin,
                         resolution="60",
                         hours=72
                     )
 
-                    candles_1h = completed_candles(
-                        raw_1h,
-                        60
-                    )
+                    candles_1h = completed_candles(raw_1h, 60)
 
                     if len(candles_5m) < 30:
                         raise Exception("Not enough 5M candles")
@@ -270,17 +255,23 @@ if st.session_state.coins:
                     if len(candles_1h) < 30:
                         raise Exception("Not enough 1H candles")
 
-                    # Calculate trends
+                    # 1H TREND
                     trend_1h, price_1h, ema9_1h, ema21_1h = get_trend(
                         candles_1h
                     )
 
+                    # 15M CONFIRMATION
                     trend_15m, price_15m, ema9_15m, ema21_15m = get_trend(
                         candles_15m
                     )
 
-                    # 5M entry
-                    entry, ema9_5m, ema21_5m = get_recent_entry(
+                    # 5M TREND
+                    trend_5m, price_5m, ema9_5m, ema21_5m = get_trend(
+                        candles_5m
+                    )
+
+                    # 5M ENTRY
+                    entry, entry_ema9, entry_ema21 = get_recent_entry(
                         candles_5m
                     )
 
@@ -288,6 +279,7 @@ if st.session_state.coins:
                     if (
                         trend_1h == "BULLISH"
                         and trend_15m == "BULLISH"
+                        and trend_5m == "BULLISH"
                         and entry == "LONG"
                     ):
                         signal = "LONG"
@@ -295,6 +287,7 @@ if st.session_state.coins:
                     elif (
                         trend_1h == "BEARISH"
                         and trend_15m == "BEARISH"
+                        and trend_5m == "BEARISH"
                         and entry == "SHORT"
                     ):
                         signal = "SHORT"
@@ -307,8 +300,9 @@ if st.session_state.coins:
                         "Signal": signal,
                         "1H Trend": trend_1h,
                         "15M Confirm": trend_15m,
+                        "5M Trend": trend_5m,
                         "5M Entry": entry,
-                        "Price": round(price_1h, 8),
+                        "Price": round(price_5m, 8),
                         "5M EMA 9": round(ema9_5m, 8),
                         "5M EMA 21": round(ema21_5m, 8),
                         "15M Candles": len(candles_15m),
@@ -321,10 +315,7 @@ if st.session_state.coins:
                         "Error": str(e)
                     })
 
-                progress.progress(
-                    (index + 1) / len(selected)
-                )
-
+                progress.progress((index + 1) / len(selected))
                 time.sleep(0.25)
 
             status.success("✅ SCAN COMPLETED")
@@ -344,10 +335,7 @@ if st.session_state.coins:
                 c2.metric("SHORT", short_count)
                 c3.metric("WAIT", wait_count)
 
-                st.dataframe(
-                    df,
-                    use_container_width=True
-                )
+                st.dataframe(df, use_container_width=True)
 
                 st.subheader("🟢 LONG SIGNALS")
                 st.dataframe(
@@ -372,10 +360,6 @@ if st.session_state.coins:
 # TIMEFRAME DATA TEST
 st.header("4. TIMEFRAME DATA TEST")
 
-st.write(
-    "BTC-USDT: 5M, 15M and 1H completed candles"
-)
-
 if st.button("🧪 TEST TIMEFRAME DATA"):
 
     try:
@@ -387,14 +371,8 @@ if st.button("🧪 TEST TIMEFRAME DATA"):
                 hours=24
             )
 
-            candles_5m = completed_candles(
-                raw_5m,
-                5
-            )
-
-            candles_15m = make_15m_candles(
-                candles_5m
-            )
+            candles_5m = completed_candles(raw_5m, 5)
+            candles_15m = make_15m_candles(candles_5m)
 
             raw_1h = get_candles(
                 "B-BTC_USDT",
@@ -402,10 +380,7 @@ if st.button("🧪 TEST TIMEFRAME DATA"):
                 hours=72
             )
 
-            candles_1h = completed_candles(
-                raw_1h,
-                60
-            )
+            candles_1h = completed_candles(raw_1h, 60)
 
         st.success("Timeframe Data Test Completed")
 
