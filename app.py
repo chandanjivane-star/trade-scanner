@@ -80,7 +80,7 @@ def completed_candles(candles, minutes):
     ]
 
 
-# CREATE 15M FROM 5M
+# CREATE COMPLETE 15M CANDLES FROM 5M
 def make_15m_candles(candles):
     groups = {}
 
@@ -98,7 +98,14 @@ def make_15m_candles(candles):
             key=lambda x: x["time"]
         )
 
-        if len(group) != 3:
+        times = [
+            timestamp_seconds(x["time"])
+            for x in group
+        ]
+
+        expected = [bucket, bucket + 300, bucket + 600]
+
+        if times != expected:
             continue
 
         result.append({
@@ -133,24 +140,66 @@ def get_trend(candles):
     return trend, closes[-1], ema9[-1], ema21[-1]
 
 
-# 5M ENTRY CROSSOVER
-def get_recent_entry(candles):
+# 5M ENTRY: CROSSOVER + PULLBACK
+def get_entry(candles):
     closes = [float(c["close"]) for c in candles]
+    opens = [float(c["open"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
 
     ema9 = get_ema(closes, 9)
     ema21 = get_ema(closes, 21)
 
+    trend = (
+        "BULLISH" if ema9[-1] > ema21[-1]
+        else "BEARISH" if ema9[-1] < ema21[-1]
+        else "NEUTRAL"
+    )
+
+    # Check recent EMA crossover
     start = max(1, len(closes) - 3)
 
     for i in range(len(closes) - 1, start - 1, -1):
 
-        if ema9[i - 1] <= ema21[i - 1] and ema9[i] > ema21[i]:
-            return "LONG", ema9[-1], ema21[-1]
+        if (
+            ema9[i - 1] <= ema21[i - 1]
+            and ema9[i] > ema21[i]
+        ):
+            return "LONG", "EMA CROSSOVER", ema9[-1], ema21[-1]
 
-        if ema9[i - 1] >= ema21[i - 1] and ema9[i] < ema21[i]:
-            return "SHORT", ema9[-1], ema21[-1]
+        if (
+            ema9[i - 1] >= ema21[i - 1]
+            and ema9[i] < ema21[i]
+        ):
+            return "SHORT", "EMA CROSSOVER", ema9[-1], ema21[-1]
 
-    return "WAIT", ema9[-1], ema21[-1]
+    # Pullback check on last two completed candles
+    previous = -2
+    latest = -1
+
+    if trend == "BULLISH":
+
+        # Previous candle touches EMA9
+        # Latest candle closes above EMA9 with bullish body
+        if (
+            lows[previous] <= ema9[previous]
+            and closes[latest] > ema9[latest]
+            and closes[latest] > opens[latest]
+        ):
+            return "LONG", "PULLBACK", ema9[-1], ema21[-1]
+
+    elif trend == "BEARISH":
+
+        # Previous candle touches EMA9
+        # Latest candle closes below EMA9 with bearish body
+        if (
+            highs[previous] >= ema9[previous]
+            and closes[latest] < ema9[latest]
+            and closes[latest] < opens[latest]
+        ):
+            return "SHORT", "PULLBACK", ema9[-1], ema21[-1]
+
+    return "WAIT", "NO ENTRY", ema9[-1], ema21[-1]
 
 
 # LOAD FUTURES
@@ -204,7 +253,9 @@ if st.session_state.coins:
     # MULTI-TIMEFRAME SCANNER
     st.header("3. MULTI-TIMEFRAME SCANNER")
 
-    st.write("1H Trend + 15M Confirmation + 5M Trend + 5M Entry")
+    st.write(
+        "1H Trend + 15M Confirmation + 5M Trend + 5M Pullback Entry"
+    )
 
     if st.button("🚀 START MULTI-TIMEFRAME SCAN"):
 
@@ -234,7 +285,7 @@ if st.session_state.coins:
 
                     candles_5m = completed_candles(raw_5m, 5)
 
-                    # 15M DATA FROM 5M
+                    # 15M DATA
                     candles_15m = make_15m_candles(candles_5m)
 
                     # 1H DATA
@@ -271,7 +322,7 @@ if st.session_state.coins:
                     )
 
                     # 5M ENTRY
-                    entry, entry_ema9, entry_ema21 = get_recent_entry(
+                    entry, entry_type, entry_ema9, entry_ema21 = get_entry(
                         candles_5m
                     )
 
@@ -302,6 +353,7 @@ if st.session_state.coins:
                         "15M Confirm": trend_15m,
                         "5M Trend": trend_5m,
                         "5M Entry": entry,
+                        "Entry Type": entry_type,
                         "Price": round(price_5m, 8),
                         "5M EMA 9": round(ema9_5m, 8),
                         "5M EMA 21": round(ema21_5m, 8),
