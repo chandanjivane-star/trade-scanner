@@ -5,26 +5,27 @@ import pandas as pd
 import time
 
 st.set_page_config(
-    page_title="TRADE SCANNER SMC",
+    page_title="TRADE SCANNER",
     page_icon="📊",
     layout="wide"
 )
 
-API = "https://public.coindcx.com/market_data/candlesticks"
-ACTIVE_API = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
+st.title("📊 TRADE SCANNER")
+st.caption("CoinDCX USDT Futures | Multi-Timeframe | SMC")
 
-st.title("📊 TRADE SCANNER PRO")
-st.caption("CoinDCX Futures | EMA + SMC + Multi-Timeframe")
+MIN_QUALITY_SCORE = 70
 
-if "symbols" not in st.session_state:
-    st.session_state.symbols = []
+CANDLE_URL = "https://public.coindcx.com/market_data/candlesticks"
+INSTRUMENT_URL = "https://api.coindcx.com/exchange/v1/derivatives/futures/data/active_instruments?margin_currency_short_name[]=USDT"
 
 
-# -----------------------------
+# -------------------------------
 # LOAD FUTURES COINS
-# -----------------------------
+# -------------------------------
+
+@st.cache_data(ttl=60)
 def load_symbols():
-    response = requests.get(ACTIVE_API, timeout=25)
+    response = requests.get(INSTRUMENT_URL, timeout=20)
     response.raise_for_status()
     data = response.json()
 
@@ -33,273 +34,269 @@ def load_symbols():
     if isinstance(data, list):
         for item in data:
             if isinstance(item, str):
-                symbol = item
+                pair = item
             elif isinstance(item, dict):
-                symbol = (
-                    item.get("pair")
-                    or item.get("symbol")
-                    or item.get("instrument")
-                )
+                pair = item.get("pair") or item.get("symbol")
             else:
-                symbol = None
+                continue
 
-            if symbol and "USDT" in str(symbol).upper():
-                symbols.append(str(symbol))
+            if pair and "USDT" in pair:
+                symbols.append(pair)
 
     return sorted(set(symbols))
 
 
-# -----------------------------
-# CANDLE DATA
-# -----------------------------
-def get_candles(pair, resolution, limit):
+# -------------------------------
+# LOAD CANDLES
+# -------------------------------
+
+def get_candles(pair, interval, limit):
+
     now = int(time.time())
-    seconds = int(resolution) * 60
-    start = now - seconds * (limit + 5)
+    seconds = interval * 60
 
     params = {
         "pair": pair,
-        "from": start,
+        "from": now - (limit + 5) * seconds,
         "to": now,
-        "resolution": resolution,
+        "resolution": str(interval),
         "pcode": "f"
     }
 
-    response = requests.get(API, params=params, timeout=25)
-    response.raise_for_status()
+    response = requests.get(
+        CANDLE_URL,
+        params=params,
+        timeout=20
+    )
 
+    response.raise_for_status()
     data = response.json()
 
     if isinstance(data, dict):
         data = data.get("data", [])
 
-    if not isinstance(data, list):
+    if not isinstance(data, list) or not data:
         return pd.DataFrame()
 
     df = pd.DataFrame(data)
 
-    required = ["time", "open", "high", "low", "close"]
+    required = ["open", "high", "low", "close"]
 
     if not all(col in df.columns for col in required):
         return pd.DataFrame()
 
+    if "time" not in df.columns:
+        if "timestamp" in df.columns:
+            df["time"] = df["timestamp"]
+        else:
+            return pd.DataFrame()
+
     for col in required:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = df.dropna(subset=required)
+    df["time"] = pd.to_numeric(df["time"], errors="coerce")
+
+    df = df.dropna(subset=required + ["time"])
 
     if df.empty:
-        return df
+        return pd.DataFrame()
 
-    if df["time"].max() > 100000000000:
+    # Convert timestamp to seconds for completed candle check
+    if df["time"].max() > 1e11:
         df["time"] = df["time"] / 1000
 
-    df = df.sort_values("time")
-    df = df.drop_duplicates(subset=["time"])
-
-    # Completed candles only
     df = df[df["time"] + seconds <= now]
 
-    return df.tail(limit).reset_index(drop=True)
+    df = df.sort_values("time").tail(limit).reset_index(drop=True)
+
+    return df
 
 
-# -----------------------------
+# -------------------------------
 # EMA
-# -----------------------------
+# -------------------------------
+
 def ema(series, period):
     return series.ewm(span=period, adjust=False).mean()
 
 
 def get_trend(df):
-    if df.empty or len(df) < 25:
-        return "DATA LOW"
+
+    if len(df) < 25:
+        return "INSUFFICIENT DATA"
 
     e9 = ema(df["close"], 9).iloc[-1]
     e21 = ema(df["close"], 21).iloc[-1]
 
     if e9 > e21:
         return "BULLISH"
+
     if e9 < e21:
         return "BEARISH"
 
     return "SIDEWAYS"
 
 
-# -----------------------------
-# 15M CANDLES
-# -----------------------------
+# -------------------------------
+# CREATE 15 MIN CANDLES
+# -------------------------------
+
 def make_15m_candles(df):
+
     if df.empty:
         return pd.DataFrame()
 
-    data = df.copy()
-    data["bucket"] = (data["time"] // 900) * 900
+    temp = df.copy()
 
-    rows = []
+    temp["datetime"] = pd.to_datetime(
+        temp["time"],
+        unit="s",
+        utc=True
+    )
 
-    for bucket, group in data.groupby("bucket"):
-        group = group.sort_values("time")
+    temp = temp.set_index("datetime")
 
-        expected = [
-            int(bucket),
-            int(bucket + 300),
-            int(bucket + 600)
-        ]
+    aggregation = {
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last"
+    }
 
-        actual = group["time"].astype(int).tolist()
+    if "volume" in temp.columns:
+        aggregation["volume"] = "sum"
 
-        if actual != expected:
-            continue
+    result = temp.resample("15min").agg(aggregation)
+    result = result.dropna(subset=["open", "high", "low", "close"])
 
-        rows.append({
-            "time": bucket,
-            "open": group.iloc[0]["open"],
-            "high": group["high"].max(),
-            "low": group["low"].min(),
-            "close": group.iloc[-1]["close"]
-        })
-
-    return pd.DataFrame(rows)
+    return result.reset_index()
 
 
-# -----------------------------
+# -------------------------------
 # ATR
-# -----------------------------
+# -------------------------------
+
 def get_atr(df, period=14):
+
     if len(df) < period + 1:
-        return None
+        return 0
 
     previous_close = df["close"].shift(1)
 
     tr1 = df["high"] - df["low"]
-    tr2 = (df["high"] - previous_close).abs()
-    tr3 = (df["low"] - previous_close).abs()
+    tr2 = abs(df["high"] - previous_close)
+    tr3 = abs(df["low"] - previous_close)
 
     true_range = pd.concat(
         [tr1, tr2, tr3],
         axis=1
     ).max(axis=1)
 
-    value = true_range.tail(period).mean()
-
-    if pd.isna(value):
-        return None
-
-    return float(value)
+    return float(true_range.tail(period).mean())
 
 
-# -----------------------------
-# CONFIRMED SWING POINTS
-# -----------------------------
+# -------------------------------
+# SWING HIGH / LOW
+# -------------------------------
+
 def get_swings(df, left=2, right=2):
-    highs = []
-    lows = []
 
-    if len(df) < left + right + 5:
-        return highs, lows
+    swing_highs = []
+    swing_lows = []
 
     for i in range(left, len(df) - right):
-        high_window = df["high"].iloc[i-left:i+right+1]
-        low_window = df["low"].iloc[i-left:i+right+1]
 
-        if df["high"].iloc[i] == high_window.max():
-            highs.append((i, float(df["high"].iloc[i])))
+        high = df["high"].iloc[i]
+        low = df["low"].iloc[i]
 
-        if df["low"].iloc[i] == low_window.min():
-            lows.append((i, float(df["low"].iloc[i])))
+        if high == df["high"].iloc[i-left:i+right+1].max():
+            swing_highs.append((i, high))
 
-    return highs, lows
+        if low == df["low"].iloc[i-left:i+right+1].min():
+            swing_lows.append((i, low))
+
+    return swing_highs, swing_lows
 
 
-# -----------------------------
+# -------------------------------
 # BOS / CHOCH
-# -----------------------------
+# -------------------------------
+
 def get_structure(df):
-    result = {
-        "Structure": "NO BREAK",
-        "Swing High": None,
-        "Swing Low": None
-    }
 
-    if len(df) < 20:
-        return result
+    if len(df) < 15:
+        return "NO BREAK"
 
-    highs, lows = get_swings(df)
+    swing_highs, swing_lows = get_swings(df)
 
-    if not highs or not lows:
-        return result
+    if not swing_highs or not swing_lows:
+        return "NO BREAK"
 
-    # Last confirmed swings before the latest candle
-    last_high = next(
-        (p for p in reversed(highs) if p[0] < len(df) - 1),
-        None
-    )
+    last_close = df["close"].iloc[-1]
 
-    last_low = next(
-        (p for p in reversed(lows) if p[0] < len(df) - 1),
-        None
-    )
+    last_swing_high = swing_highs[-1][1]
+    last_swing_low = swing_lows[-1][1]
 
-    if last_high is None or last_low is None:
-        return result
+    previous_trend = get_trend(df.iloc[:-1])
 
-    latest = df.iloc[-1]
-    previous = df.iloc[-2]
+    if last_close > last_swing_high:
 
-    result["Swing High"] = last_high[1]
-    result["Swing Low"] = last_low[1]
-
-    # Recent previous trend
-    previous_trend = get_trend(df.iloc[:-1].tail(25))
-
-    if latest["close"] > last_high[1] and previous["close"] <= last_high[1]:
         if previous_trend == "BEARISH":
-            result["Structure"] = "BULLISH CHOCH"
-        else:
-            result["Structure"] = "BULLISH BOS"
+            return "BULLISH CHOCH"
 
-    elif latest["close"] < last_low[1] and previous["close"] >= last_low[1]:
+        return "BULLISH BOS"
+
+    if last_close < last_swing_low:
+
         if previous_trend == "BULLISH":
-            result["Structure"] = "BEARISH CHOCH"
-        else:
-            result["Structure"] = "BEARISH BOS"
+            return "BEARISH CHOCH"
 
-    return result
+        return "BEARISH BOS"
+
+    return "NO BREAK"
 
 
-# -----------------------------
+# -------------------------------
 # LIQUIDITY SWEEP
-# -----------------------------
+# -------------------------------
+
 def get_liquidity_sweep(df):
+
     if len(df) < 12:
         return "NONE"
 
     latest = df.iloc[-1]
     previous = df.iloc[-11:-1]
 
-    old_low = float(previous["low"].min())
-    old_high = float(previous["high"].max())
+    previous_high = previous["high"].max()
+    previous_low = previous["low"].min()
 
-    # Price takes low liquidity and closes back above
-    if latest["low"] < old_low and latest["close"] > old_low:
-        return "BULLISH SWEEP"
-
-    # Price takes high liquidity and closes back below
-    if latest["high"] > old_high and latest["close"] < old_high:
+    if (
+        latest["high"] > previous_high
+        and latest["close"] < previous_high
+    ):
         return "BEARISH SWEEP"
+
+    if (
+        latest["low"] < previous_low
+        and latest["close"] > previous_low
+    ):
+        return "BULLISH SWEEP"
 
     return "NONE"
 
 
-# -----------------------------
-# 5M FAIR VALUE GAP
-# -----------------------------
+# -------------------------------
+# FAIR VALUE GAP
+# -------------------------------
+
 def get_fvg(df):
+
     if len(df) < 3:
         return "NONE"
 
-    latest = df.iloc[-1]
     first = df.iloc[-3]
+    latest = df.iloc[-1]
 
     if latest["low"] > first["high"]:
         return "BULLISH FVG"
@@ -310,133 +307,156 @@ def get_fvg(df):
     return "NONE"
 
 
-# -----------------------------
-# 5M ORDER BLOCK
-# -----------------------------
+# -------------------------------
+# ORDER BLOCK
+# -------------------------------
+
 def get_order_block(df):
-    if len(df) < 12:
+
+    if len(df) < 5:
         return "NONE"
 
-    recent = df.iloc[-12:-1]
+    recent = df.iloc[-6:-1]
+    latest = df.iloc[-1]
 
     for i in range(len(recent) - 1, -1, -1):
+
         candle = recent.iloc[i]
 
-        future = recent.iloc[i+1:]
+        if (
+            candle["close"] < candle["open"]
+            and latest["close"] > candle["high"]
+        ):
+            return "BULLISH OB"
 
-        if future.empty:
-            continue
-
-        if candle["close"] < candle["open"]:
-            move = float(future["close"].iloc[-1] - candle["high"])
-
-            if move > 0:
-                return "BULLISH OB"
-
-        if candle["close"] > candle["open"]:
-            move = float(candle["low"] - future["close"].iloc[-1])
-
-            if move > 0:
-                return "BEARISH OB"
+        if (
+            candle["close"] > candle["open"]
+            and latest["close"] < candle["low"]
+        ):
+            return "BEARISH OB"
 
     return "NONE"
 
 
-# -----------------------------
-# 5M EMA PULLBACK
-# -----------------------------
+# -------------------------------
+# 5M PULLBACK ENTRY
+# -------------------------------
+
 def get_entry(df):
+
     if len(df) < 30:
-        return "WAIT", "DATA LOW"
+        return "WAIT", "NO ENTRY"
 
-    data = df.copy()
+    temp = df.copy()
 
-    data["ema9"] = ema(data["close"], 9)
-    data["ema21"] = ema(data["close"], 21)
+    temp["EMA9"] = ema(temp["close"], 9)
+    temp["EMA21"] = ema(temp["close"], 21)
 
-    latest = data.iloc[-1]
-    previous = data.iloc[-2]
-    recent = data.iloc[-6:-1]
+    latest = temp.iloc[-1]
+    previous = temp.iloc[-6:-1]
 
-    bullish = latest["ema9"] > latest["ema21"]
-    bearish = latest["ema9"] < latest["ema21"]
+    trend = get_trend(temp)
 
-    bullish_touch = (
-        recent["low"] <= recent["ema9"]
-    ).any()
+    if trend == "BULLISH":
 
-    bearish_touch = (
-        recent["high"] >= recent["ema9"]
-    ).any()
+        touched = (
+            (previous["low"] <= previous["EMA9"])
+            | (previous["close"] <= previous["EMA9"])
+        ).any()
 
-    if (
-        bullish
-        and bullish_touch
-        and latest["close"] > latest["ema9"]
-        and latest["close"] > latest["open"]
-    ):
-        return "LONG", "PULLBACK"
+        if (
+            touched
+            and latest["close"] > latest["EMA9"]
+            and latest["close"] > latest["open"]
+        ):
+            return "LONG", "PULLBACK"
 
-    if (
-        bearish
-        and bearish_touch
-        and latest["close"] < latest["ema9"]
-        and latest["close"] < latest["open"]
-    ):
-        return "SHORT", "PULLBACK"
+    if trend == "BEARISH":
+
+        touched = (
+            (previous["high"] >= previous["EMA9"])
+            | (previous["close"] >= previous["EMA9"])
+        ).any()
+
+        if (
+            touched
+            and latest["close"] < latest["EMA9"]
+            and latest["close"] < latest["open"]
+        ):
+            return "SHORT", "PULLBACK"
 
     return "WAIT", "NO ENTRY"
 
 
-# -----------------------------
+# -------------------------------
 # QUALITY SCORE
-# -----------------------------
+# -------------------------------
+
 def calculate_score(
-    signal,
-    trend1h,
-    trend15,
-    trend5,
+    direction,
+    trend_1h,
+    trend_15m,
+    trend_5m,
     structure,
     sweep,
     fvg,
     order_block,
     entry_type
 ):
-    score = 0
 
-    if signal == "WAIT":
+    if direction not in ["LONG", "SHORT"]:
         return 0
 
-    direction = signal
+    score = 0
 
-    if trend1h == ("BULLISH" if direction == "LONG" else "BEARISH"):
-        score += 20
+    matching_trend = (
+        "BULLISH" if direction == "LONG" else "BEARISH"
+    )
 
-    if trend15 == ("BULLISH" if direction == "LONG" else "BEARISH"):
-        score += 20
+    matching_structure = (
+        ["BULLISH BOS", "BULLISH CHOCH"]
+        if direction == "LONG"
+        else ["BEARISH BOS", "BEARISH CHOCH"]
+    )
 
-    if trend5 == ("BULLISH" if direction == "LONG" else "BEARISH"):
+    matching_sweep = (
+        "BULLISH SWEEP" if direction == "LONG"
+        else "BEARISH SWEEP"
+    )
+
+    matching_fvg = (
+        "BULLISH FVG" if direction == "LONG"
+        else "BEARISH FVG"
+    )
+
+    matching_ob = (
+        "BULLISH OB" if direction == "LONG"
+        else "BEARISH OB"
+    )
+
+    # Trend alignment
+    if trend_1h == matching_trend:
+        score += 15
+
+    if trend_15m == matching_trend:
+        score += 15
+
+    if trend_5m == matching_trend:
         score += 10
 
-    if direction == "LONG":
-        if structure in ["BULLISH BOS", "BULLISH CHOCH"]:
-            score += 15
-        if sweep == "BULLISH SWEEP":
-            score += 15
-        if fvg == "BULLISH FVG":
-            score += 5
-        if order_block == "BULLISH OB":
-            score += 5
+    # Important SMC confirmations
+    if structure in matching_structure:
+        score += 20
 
-    else:
-        if structure in ["BEARISH BOS", "BEARISH CHOCH"]:
-            score += 15
-        if sweep == "BEARISH SWEEP":
-            score += 15
-        if fvg == "BEARISH FVG":
-            score += 5
-        if order_block == "BEARISH OB":
-            score += 5
+    if sweep == matching_sweep:
+        score += 20
+
+    # Other confirmations
+    if fvg == matching_fvg:
+        score += 5
+
+    if order_block == matching_ob:
+        score += 5
 
     if entry_type == "PULLBACK":
         score += 10
@@ -444,23 +464,24 @@ def calculate_score(
     return min(score, 100)
 
 
-# -----------------------------
+# -------------------------------
 # ENTRY / SL / TARGETS
-# -----------------------------
-def calculate_levels(df, signal):
-    atr = get_atr(df)
+# -------------------------------
 
-    if atr is None or atr <= 0:
-        return None
+def calculate_levels(df, direction, atr):
 
-    entry = float(df.iloc[-1]["close"])
+    entry = float(df["close"].iloc[-1])
+
     recent = df.tail(10)
 
-    if signal == "LONG":
-        swing = float(recent["low"].min())
-        stop = min(swing, entry - (1.5 * atr))
+    if direction == "LONG":
 
-        risk = entry - stop
+        swing_low = float(recent["low"].min())
+        atr_stop = entry - (1.5 * atr)
+
+        stop_loss = min(swing_low, atr_stop)
+
+        risk = entry - stop_loss
 
         if risk <= 0:
             return None
@@ -470,10 +491,13 @@ def calculate_levels(df, signal):
         target3 = entry + (4 * risk)
 
     else:
-        swing = float(recent["high"].max())
-        stop = max(swing, entry + (1.5 * atr))
 
-        risk = stop - entry
+        swing_high = float(recent["high"].max())
+        atr_stop = entry + (1.5 * atr)
+
+        stop_loss = max(swing_high, atr_stop)
+
+        risk = stop_loss - entry
 
         if risk <= 0:
             return None
@@ -484,22 +508,134 @@ def calculate_levels(df, signal):
 
     return {
         "Entry Price": entry,
-        "Stop Loss": stop,
-        "Target 1 (1:2)": target1,
-        "Target 2 (1:3)": target2,
-        "Target 3 (1:4)": target3,
-        "ATR 14": atr
+        "Stop Loss": stop_loss,
+        "Target 1": target1,
+        "Target 2": target2,
+        "Target 3": target3,
+        "ATR": atr
     }
 
 
-# -----------------------------
-# LOAD COINS
-# -----------------------------
-st.subheader("1. Load Futures Coins")
+# -------------------------------
+# SCAN ONE COIN
+# -------------------------------
 
-if st.button("LOAD FUTURES COINS", type="primary"):
+def scan_coin(pair):
+
+    df_5m = get_candles(pair, 5, 288)
+    df_1h = get_candles(pair, 60, 72)
+
+    if len(df_5m) < 30 or len(df_1h) < 25:
+        return None
+
+    df_15m = make_15m_candles(df_5m)
+
+    if len(df_15m) < 25:
+        return None
+
+    trend_1h = get_trend(df_1h)
+    trend_15m = get_trend(df_15m)
+    trend_5m = get_trend(df_5m)
+
+    entry_signal, entry_type = get_entry(df_5m)
+
+    structure = get_structure(df_15m)
+    sweep = get_liquidity_sweep(df_15m)
+    fvg = get_fvg(df_5m)
+    order_block = get_order_block(df_5m)
+
+    direction = "WAIT"
+
+    if (
+        trend_1h == "BULLISH"
+        and trend_15m == "BULLISH"
+        and trend_5m == "BULLISH"
+        and entry_signal == "LONG"
+    ):
+        direction = "LONG"
+
+    elif (
+        trend_1h == "BEARISH"
+        and trend_15m == "BEARISH"
+        and trend_5m == "BEARISH"
+        and entry_signal == "SHORT"
+    ):
+        direction = "SHORT"
+
+    score = calculate_score(
+        direction,
+        trend_1h,
+        trend_15m,
+        trend_5m,
+        structure,
+        sweep,
+        fvg,
+        order_block,
+        entry_type
+    )
+
+    # Minimum Quality Score filter
+    final_signal = direction
+
+    if score < MIN_QUALITY_SCORE:
+        final_signal = "WAIT"
+
+    levels = {
+        "Entry Price": None,
+        "Stop Loss": None,
+        "Target 1": None,
+        "Target 2": None,
+        "Target 3": None,
+        "ATR": None
+    }
+
+    if final_signal in ["LONG", "SHORT"]:
+
+        atr = get_atr(df_5m)
+
+        if atr > 0:
+            calculated = calculate_levels(
+                df_5m,
+                final_signal,
+                atr
+            )
+
+            if calculated:
+                levels = calculated
+            else:
+                final_signal = "WAIT"
+
+        else:
+            final_signal = "WAIT"
+
+    return {
+        "Coin": pair,
+        "Signal": final_signal,
+        "Quality Score": score,
+        "1H Trend": trend_1h,
+        "15M Confirm": trend_15m,
+        "5M Trend": trend_5m,
+        "5M Entry": entry_signal,
+        "Entry Type": entry_type,
+        "15M Structure": structure,
+        "Liquidity Sweep": sweep,
+        "5M FVG": fvg,
+        "5M Order Block": order_block,
+        **levels
+    }
+
+
+# -------------------------------
+# STREAMLIT APP
+# -------------------------------
+
+if "symbols" not in st.session_state:
+    st.session_state.symbols = []
+
+if st.button("LOAD FUTURES COINS"):
+
     try:
-        with st.spinner("Loading futures coins..."):
+        with st.spinner("Loading Futures Coins..."):
             st.session_state.symbols = load_symbols()
 
         st.success(
@@ -510,165 +646,97 @@ if st.button("LOAD FUTURES COINS", type="primary"):
         st.error(f"Coin loading error: {e}")
 
 
-# -----------------------------
-# SELECT COINS
-# -----------------------------
-st.subheader("2. Select Coins")
-
 if st.session_state.symbols:
 
-    selected = st.multiselect(
-        "Select maximum 10 USDT Futures",
-        options=st.session_state.symbols,
-        default=[
-            x for x in ["B-BTC_USDT"]
-            if x in st.session_state.symbols
-        ],
+    selected_coins = st.multiselect(
+        "Select Futures Coins (Maximum 10)",
+        st.session_state.symbols,
+        default=st.session_state.symbols[:10],
         max_selections=10
     )
 
-    st.write(f"Selected Coins: {len(selected)} / 10")
+    if st.button("START SCAN"):
 
-    # -----------------------------
-    # START SCAN
-    # -----------------------------
-    if st.button("START SCAN", type="primary"):
+        results = []
 
-        if not selected:
-            st.warning("Please select at least one coin.")
+        progress = st.progress(0)
+        status = st.empty()
+
+        total = len(selected_coins)
+
+        if total == 0:
+            st.warning("Please select coins first.")
 
         else:
-            results = []
-            progress = st.progress(0)
-            status = st.empty()
 
-            for index, pair in enumerate(selected):
-                status.write(f"Scanning {pair}...")
+            for index, coin in enumerate(selected_coins):
+
+                status.write(f"Scanning: {coin}")
 
                 try:
-                    df5 = get_candles(pair, "5", 288)
-                    df1h = get_candles(pair, "60", 72)
-                    df15 = make_15m_candles(df5)
+                    result = scan_coin(coin)
 
-                    if (
-                        len(df5) < 30
-                        or len(df15) < 25
-                        or len(df1h) < 25
-                    ):
-                        results.append({
-                            "Coin": pair,
-                            "Signal": "WAIT",
-                            "Reason": "DATA LOW"
-                        })
-
-                        progress.progress((index + 1) / len(selected))
-                        continue
-
-                    trend1h = get_trend(df1h)
-                    trend15 = get_trend(df15)
-                    trend5 = get_trend(df5)
-
-                    structure_data = get_structure(df15)
-                    structure = structure_data["Structure"]
-
-                    sweep = get_liquidity_sweep(df15)
-                    fvg = get_fvg(df5)
-                    order_block = get_order_block(df5)
-
-                    entry_signal, entry_type = get_entry(df5)
-
-                    signal = "WAIT"
-
-                    if (
-                        trend1h == "BULLISH"
-                        and trend15 == "BULLISH"
-                        and trend5 == "BULLISH"
-                        and entry_signal == "LONG"
-                    ):
-                        signal = "LONG"
-
-                    elif (
-                        trend1h == "BEARISH"
-                        and trend15 == "BEARISH"
-                        and trend5 == "BEARISH"
-                        and entry_signal == "SHORT"
-                    ):
-                        signal = "SHORT"
-
-                    score = calculate_score(
-                        signal,
-                        trend1h,
-                        trend15,
-                        trend5,
-                        structure,
-                        sweep,
-                        fvg,
-                        order_block,
-                        entry_type
-                    )
-
-                    row = {
-                        "Coin": pair,
-                        "Signal": signal,
-                        "Quality Score": score,
-                        "1H Trend": trend1h,
-                        "15M Confirm": trend15,
-                        "5M Trend": trend5,
-                        "5M Entry": entry_signal,
-                        "Entry Type": entry_type,
-                        "15M Structure": structure,
-                        "Liquidity Sweep": sweep,
-                        "5M FVG": fvg,
-                        "5M Order Block": order_block
-                    }
-
-                    if signal in ["LONG", "SHORT"]:
-                        levels = calculate_levels(df5, signal)
-
-                        if levels:
-                            row.update(levels)
-                        else:
-                            row["Signal"] = "WAIT"
-                            row["Quality Score"] = 0
-                            row["Entry Type"] = "LEVEL ERROR"
-
-                    results.append(row)
+                    if result:
+                        results.append(result)
 
                 except Exception as e:
-                    results.append({
-                        "Coin": pair,
-                        "Signal": "ERROR",
-                        "Error": str(e)
-                    })
+                    st.warning(f"{coin}: {e}")
 
-                progress.progress((index + 1) / len(selected))
+                progress.progress((index + 1) / total)
 
-            status.success("Scan Completed!")
+            status.write("Scan Completed")
 
-            result_df = pd.DataFrame(results)
+            if results:
 
-            st.subheader("3. Scanner Results")
+                result_df = pd.DataFrame(results)
 
-            st.dataframe(
-                result_df,
-                use_container_width=True,
-                hide_index=True
-            )
+                st.subheader("Futures Scan Results")
 
-            st.download_button(
-                "DOWNLOAD RESULTS CSV",
-                data=result_df.to_csv(index=False),
-                file_name="trade_scanner_smc_results.csv",
-                mime="text/csv"
-            )
+                st.dataframe(
+                    result_df,
+                    use_container_width=True,
+                    hide_index=True
+                )
 
-else:
-    st.info("First click LOAD FUTURES COINS to load the coin list.")
+                st.download_button(
+                    "DOWNLOAD CSV",
+                    result_df.to_csv(index=False),
+                    file_name="trade_scanner_results.csv",
+                    mime="text/csv"
+                )
+
+                st.subheader("Signal Summary")
+
+                long_count = (
+                    result_df["Signal"] == "LONG"
+                ).sum()
+
+                short_count = (
+                    result_df["Signal"] == "SHORT"
+                ).sum()
+
+                wait_count = (
+                    result_df["Signal"] == "WAIT"
+                ).sum()
+
+                col1, col2, col3 = st.columns(3)
+
+                col1.metric("LONG", int(long_count))
+                col2.metric("SHORT", int(short_count))
+                col3.metric("WAIT", int(wait_count))
+
+            else:
+                st.warning(
+                    "No scan results. Please try again."
+                )
+
 
 st.divider()
 
 st.caption(
-    "SMC indicators are rule-based approximations, not guaranteed institutional signals. "
-    "Quality Score is not a win probability. Targets are risk multiples, not liquidity targets. "
-    "Backtest and paper trade before considering live trading."
+    "Minimum Quality Score: 70 | "
+    "Below 70 = WAIT | "
+    "SMC rules are simplified approximations. "
+    "Score is not a win probability. "
+    "Backtest and paper trade before live trading."
 )
