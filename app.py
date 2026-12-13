@@ -16,7 +16,7 @@ if "coins" not in st.session_state:
     st.session_state.coins = []
 
 
-# EMA CALCULATION
+# EMA
 def get_ema(values, period):
     multiplier = 2 / (period + 1)
     ema = values[0]
@@ -45,7 +45,7 @@ def get_candles(pair, resolution="5", hours=24):
 
     params = {
         "pair": pair,
-        "from": now - (hours * 3600),
+        "from": now - hours * 3600,
         "to": now,
         "resolution": resolution,
         "pcode": "f"
@@ -123,7 +123,7 @@ def make_15m_candles(candles):
     return result
 
 
-# EMA TREND
+# TREND
 def get_trend(candles):
     closes = [float(c["close"]) for c in candles]
 
@@ -140,7 +140,7 @@ def get_trend(candles):
     return trend, closes[-1], ema9[-1], ema21[-1]
 
 
-# 5M ENTRY: CROSSOVER + PULLBACK
+# 5M ENTRY
 def get_entry(candles):
     closes = [float(c["close"]) for c in candles]
     opens = [float(c["open"]) for c in candles]
@@ -156,50 +156,117 @@ def get_entry(candles):
         else "NEUTRAL"
     )
 
-    # Check recent EMA crossover
+    # Recent crossover
     start = max(1, len(closes) - 3)
 
     for i in range(len(closes) - 1, start - 1, -1):
 
-        if (
-            ema9[i - 1] <= ema21[i - 1]
-            and ema9[i] > ema21[i]
-        ):
+        if ema9[i - 1] <= ema21[i - 1] and ema9[i] > ema21[i]:
             return "LONG", "EMA CROSSOVER", ema9[-1], ema21[-1]
 
-        if (
-            ema9[i - 1] >= ema21[i - 1]
-            and ema9[i] < ema21[i]
-        ):
+        if ema9[i - 1] >= ema21[i - 1] and ema9[i] < ema21[i]:
             return "SHORT", "EMA CROSSOVER", ema9[-1], ema21[-1]
 
-    # Pullback check on last two completed candles
-    previous = -2
-    latest = -1
-
+    # Pullback
     if trend == "BULLISH":
-
-        # Previous candle touches EMA9
-        # Latest candle closes above EMA9 with bullish body
         if (
-            lows[previous] <= ema9[previous]
-            and closes[latest] > ema9[latest]
-            and closes[latest] > opens[latest]
+            lows[-2] <= ema9[-2]
+            and closes[-1] > ema9[-1]
+            and closes[-1] > opens[-1]
         ):
             return "LONG", "PULLBACK", ema9[-1], ema21[-1]
 
     elif trend == "BEARISH":
-
-        # Previous candle touches EMA9
-        # Latest candle closes below EMA9 with bearish body
         if (
-            highs[previous] >= ema9[previous]
-            and closes[latest] < ema9[latest]
-            and closes[latest] < opens[latest]
+            highs[-2] >= ema9[-2]
+            and closes[-1] < ema9[-1]
+            and closes[-1] < opens[-1]
         ):
             return "SHORT", "PULLBACK", ema9[-1], ema21[-1]
 
     return "WAIT", "NO ENTRY", ema9[-1], ema21[-1]
+
+
+# ATR CALCULATION
+def get_atr(candles, period=14):
+    true_ranges = []
+
+    for i in range(1, len(candles)):
+        high = float(candles[i]["high"])
+        low = float(candles[i]["low"])
+        previous_close = float(candles[i - 1]["close"])
+
+        tr = max(
+            high - low,
+            abs(high - previous_close),
+            abs(low - previous_close)
+        )
+
+        true_ranges.append(tr)
+
+    if len(true_ranges) < period:
+        raise Exception("Not enough candles for ATR")
+
+    return sum(true_ranges[-period:]) / period
+
+
+# ENTRY, STOP LOSS AND TARGETS
+def calculate_trade_levels(candles, signal):
+    entry = float(candles[-1]["close"])
+    atr = get_atr(candles, 14)
+
+    recent = candles[-11:-1]
+
+    if len(recent) < 5:
+        raise Exception("Not enough candles for swing calculation")
+
+    if signal == "LONG":
+        swing_low = min(float(c["low"]) for c in recent)
+
+        # SL below both swing low and ATR distance
+        stop_loss = min(
+            swing_low,
+            entry - (1.5 * atr)
+        )
+
+        risk = entry - stop_loss
+
+        if risk <= 0:
+            raise Exception("Invalid LONG stop loss")
+
+        target1 = entry + (2 * risk)
+        target2 = entry + (3 * risk)
+        target3 = entry + (4 * risk)
+
+    elif signal == "SHORT":
+        swing_high = max(float(c["high"]) for c in recent)
+
+        # SL above both swing high and ATR distance
+        stop_loss = max(
+            swing_high,
+            entry + (1.5 * atr)
+        )
+
+        risk = stop_loss - entry
+
+        if risk <= 0:
+            raise Exception("Invalid SHORT stop loss")
+
+        target1 = entry - (2 * risk)
+        target2 = entry - (3 * risk)
+        target3 = entry - (4 * risk)
+
+    else:
+        return {}
+
+    return {
+        "Entry": entry,
+        "Stop Loss": stop_loss,
+        "Target 1 (1:2)": target1,
+        "Target 2 (1:3)": target2,
+        "Target 3 (1:4)": target3,
+        "ATR 14": atr
+    }
 
 
 # LOAD FUTURES
@@ -250,11 +317,11 @@ if st.session_state.coins:
 
     st.write(f"Selected: {len(selected)} / 10")
 
-    # MULTI-TIMEFRAME SCANNER
+    # SCANNER
     st.header("3. MULTI-TIMEFRAME SCANNER")
 
     st.write(
-        "1H Trend + 15M Confirmation + 5M Trend + 5M Pullback Entry"
+        "1H Trend + 15M Confirmation + 5M Trend + Pullback Entry"
     )
 
     if st.button("🚀 START MULTI-TIMEFRAME SCAN"):
@@ -306,22 +373,20 @@ if st.session_state.coins:
                     if len(candles_1h) < 30:
                         raise Exception("Not enough 1H candles")
 
-                    # 1H TREND
+                    # TRENDS
                     trend_1h, price_1h, ema9_1h, ema21_1h = get_trend(
                         candles_1h
                     )
 
-                    # 15M CONFIRMATION
                     trend_15m, price_15m, ema9_15m, ema21_15m = get_trend(
                         candles_15m
                     )
 
-                    # 5M TREND
                     trend_5m, price_5m, ema9_5m, ema21_5m = get_trend(
                         candles_5m
                     )
 
-                    # 5M ENTRY
+                    # ENTRY
                     entry, entry_type, entry_ema9, entry_ema21 = get_entry(
                         candles_5m
                     )
@@ -346,6 +411,12 @@ if st.session_state.coins:
                     else:
                         signal = "WAIT"
 
+                    # TRADE LEVELS
+                    levels = calculate_trade_levels(
+                        candles_5m,
+                        signal
+                    ) if signal in ["LONG", "SHORT"] else {}
+
                     results.append({
                         "Coin": coin,
                         "Signal": signal,
@@ -354,9 +425,12 @@ if st.session_state.coins:
                         "5M Trend": trend_5m,
                         "5M Entry": entry,
                         "Entry Type": entry_type,
-                        "Price": round(price_5m, 8),
-                        "5M EMA 9": round(ema9_5m, 8),
-                        "5M EMA 21": round(ema21_5m, 8),
+                        "Entry Price": levels.get("Entry"),
+                        "Stop Loss": levels.get("Stop Loss"),
+                        "Target 1 (1:2)": levels.get("Target 1 (1:2)"),
+                        "Target 2 (1:3)": levels.get("Target 2 (1:3)"),
+                        "Target 3 (1:4)": levels.get("Target 3 (1:4)"),
+                        "ATR 14": levels.get("ATR 14"),
                         "15M Candles": len(candles_15m),
                         "1H Candles": len(candles_1h)
                     })
@@ -409,7 +483,7 @@ if st.session_state.coins:
                 )
 
 
-# TIMEFRAME DATA TEST
+# TIMEFRAME TEST
 st.header("4. TIMEFRAME DATA TEST")
 
 if st.button("🧪 TEST TIMEFRAME DATA"):
@@ -441,15 +515,6 @@ if st.button("🧪 TEST TIMEFRAME DATA"):
         col1.metric("5M Candles", len(candles_5m))
         col2.metric("15M Candles", len(candles_15m))
         col3.metric("1H Candles", len(candles_1h))
-
-        st.write("5M Data:")
-        st.json(candles_5m[-2:])
-
-        st.write("15M Data:")
-        st.json(candles_15m[-2:])
-
-        st.write("1H Data:")
-        st.json(candles_1h[-2:])
 
     except Exception as e:
         st.error(f"Timeframe Test Error: {e}")
